@@ -1,0 +1,1670 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Monster Quest DS</title>
+<style>
+  html,body{
+    margin:0;padding:0;background:#111;height:100%;
+    display:flex;align-items:center;justify-content:center;
+    font-family:'Courier New',monospace;
+    overflow:hidden;
+  }
+  #wrap{
+    position:relative;
+    width:512px;height:384px;
+    background:#000;
+    box-shadow:0 0 0 4px #222, 0 0 40px rgba(0,0,0,.8);
+  }
+  canvas{
+    width:512px;height:384px;
+    image-rendering:pixelated;
+    image-rendering:-moz-crisp-edges;
+    display:block;
+  }
+  #mute{
+    position:absolute;top:4px;right:4px;
+    width:22px;height:22px;border-radius:4px;
+    border:2px solid #222;background:#fff;
+    cursor:pointer;font-size:11px;line-height:1;
+    z-index:10;padding:0;
+  }
+  #hint{
+    position:absolute;left:0;bottom:-22px;width:100%;
+    text-align:center;color:#888;font-size:11px;
+    font-family:monospace;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="256" height="192"></canvas>
+  <button id="mute" title="Mute / Unmute">🔊</button>
+</div>
+<div id="hint">ZQSD / Flèches · Entrée/Espace valider · Échap annuler</div>
+
+<script>
+/* =========================================================================
+   1) CONFIG & CONSTANTES
+   ========================================================================= */
+const W = 256, H = 192;         // taille interne (DS-like)
+const TILE = 16;                // taille des tuiles
+const SCALE = 2;                // upscale canvas (CSS)
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// Vitesse & timing
+const MOVE_STEP = 16;           // pixels par pas
+const WALK_FRAME_MS = 90;
+const ENCOUNTER_RATE = 0.12;    // probabilité à chaque pas en haute herbe
+
+// Couleurs globales
+const COL = {
+  grass1:'#7bc043', grass2:'#5da032', grass3:'#3f7d24',
+  dirt:'#c9a26a', dirt2:'#a37d4b',
+  water1:'#3aa0e0', water2:'#2a7fc0', water3:'#1d5d94',
+  tree1:'#1f7a3a', tree2:'#0f5c2a', trunk:'#5a3b1e',
+  roof:'#c94a3c', roof2:'#a03528', wall:'#f2e7c9', wall2:'#e0d2a8',
+  fence:'#8b6a3d', sign:'#c9a26a', signTxt:'#2c1c0c',
+  path:'#d9c58a', flower1:'#ff7ab0', flower2:'#ffd84a',
+  uiBg:'#ffffff', uiBorder:'#2b2b3a', uiTxt:'#1b1b2a', uiAccent:'#3b6ee0',
+  shadow:'rgba(0,0,0,0.25)'
+};
+
+// Palettes des types
+const TYPE_COL = {
+  Feu:'#e8563b', Eau:'#3b8ce8', Plante:'#4bb14b',
+  Normal:'#b3b3b3', Électrik:'#e8c73b'
+};
+
+/* =========================================================================
+   2) BASE DE DONNÉES
+   ========================================================================= */
+
+// ---- Types & efficacité -------------------------------------------------
+const TYPE_CHART = {
+  Feu:    { Plante:2, Eau:0.5, Feu:0.5 },
+  Eau:    { Feu:2, Eau:0.5, Plante:0.5 },
+  Plante: { Eau:2, Feu:0.5, Plante:0.5 },
+  Électrik:{ Eau:2, Électrik:0.5, Plante:0.5 },
+  Normal: {}
+};
+
+// ---- Attaques -----------------------------------------------------------
+const MOVES = {
+  charge:   { name:'Charge',      type:'Normal',  power:40, pp:35, desc:'Attaque physique simple.' },
+  griffe:   { name:'Griffe',      type:'Normal',  power:45, pp:30, desc:'Griffe rapide.' },
+  flamme:   { name:'Flammèche',   type:'Feu',     power:50, pp:25, desc:'Petite boule de feu.' },
+  lance_eau:{ name:'Lance-Eau',   type:'Eau',     power:50, pp:25, desc:'Jet d\'eau.' },
+  feuille:  { name:'Tranch\'Herbe',type:'Plante', power:50, pp:25, desc:'Lame végétale.' },
+  eclair:   { name:'Étincelle',   type:'Électrik',power:50, pp:25, desc:'Décharge électrique.' },
+  morsure:  { name:'Morsure',     type:'Normal',  power:60, pp:20, desc:'Morsure puissante.' },
+  bulle:    { name:'Bulle',       type:'Eau',     power:40, pp:30, desc:'Bulle percutante.' }
+};
+
+// ---- Espèces ------------------------------------------------------------
+// Chaque espèce : nom, type, stats de base, sprite draw(), moves par défaut.
+const SPECIES = {
+  flamillon: {
+    name:'Flamillon', type:'Feu',
+    base:{ hp:45, atk:52, def:43, spd:60 },
+    color:'#e8563b', color2:'#ffb347',
+    moves:['flamme','griffe','charge','morsure']
+  },
+  aquafin: {
+    name:'Aquafin', type:'Eau',
+    base:{ hp:50, atk:48, def:50, spd:45 },
+    color:'#3b8ce8', color2:'#a7d8ff',
+    moves:['lance_eau','bulle','charge','griffe']
+  },
+  sylverbe: {
+    name:'Sylverbe', type:'Plante',
+    base:{ hp:52, atk:47, def:52, spd:43 },
+    color:'#4bb14b', color2:'#c9f58a',
+    moves:['feuille','charge','griffe','morsure']
+  },
+  voltigre: {
+    name:'Voltigre', type:'Électrik',
+    base:{ hp:42, atk:55, def:40, spd:68 },
+    color:'#e8c73b', color2:'#fff3a0',
+    moves:['eclair','charge','griffe','morsure']
+  },
+  ronchon: {
+    name:'Ronchon', type:'Normal',
+    base:{ hp:60, atk:45, def:48, spd:35 },
+    color:'#b3b3b3', color2:'#e8e8e8',
+    moves:['charge','griffe','morsure','bulle']
+  },
+  mandibul: {
+    name:'Mandibul', type:'Normal',
+    base:{ hp:48, atk:58, def:42, spd:50 },
+    color:'#8a6ab8', color2:'#d0b8f0',
+    moves:['morsure','griffe','charge','eclair']
+  }
+};
+
+// ---- Objets -------------------------------------------------------------
+const ITEMS = {
+  potion:   { name:'Potion',        heal:20,  desc:'Rend 20 PV.' },
+  superpotion:{ name:'Super Potion',heal:50,  desc:'Rend 50 PV.' },
+  ball:     { name:'Sphère Capture', capture:true, desc:'Capture un monstre.' }
+};
+
+// ---- PNJ & dresseurs ----------------------------------------------------
+const NPCS = [
+  {
+    id:'nurse', name:'Infirmière', x:6, y:5,
+    dialogue:[ "Bienvenue au Centre de Soin !", "Je soigne ton équipe gratuitement." ],
+    heal:true
+  },
+  {
+    id:'oldman', name:'Ancien', x:9, y:8,
+    dialogue:[ "Les hautes herbes cachent des monstres.", "Approche-toi prudemment !" ]
+  },
+  {
+    id:'rival', name:'Rival', x:19, y:11,
+    dialogue:[ "Hé ! Un combat de monstres ?", "Vas-y, montre-moi ce que tu vaux !" ],
+    trainer:true,
+    team:['ronchon','mandibul']
+  }
+];
+
+// ---- Panneau ------------------------------------------------------------
+const SIGN = { x:12, y:12, text:"↑ Village · Centre de Soin ← Route des Hautes Herbes →" };
+
+// ---- Carte (ASCII) ------------------------------------------------------
+// 0 = herbe, 1 = chemin, 2 = eau, 3 = arbre, 4 = haute herbe,
+// 5 = mur/maison (bloquant), 6 = toit, 7 = porte (déco), 8 = barrière
+// La carte fait 40x30 tuiles (640x480 pixels), caméra 256x192.
+const MAP_W = 40, MAP_H = 30;
+
+function buildMap() {
+  const m = [];
+  for (let y=0;y<MAP_H;y++){ m.push(new Array(MAP_W).fill(0)); }
+
+  // Bordures d'arbres
+  for (let x=0;x<MAP_W;x++){ m[0][x]=3; m[MAP_H-1][x]=3; }
+  for (let y=0;y<MAP_H;y++){ m[y][0]=3; m[y][MAP_W-1]=3; }
+
+  // Chemin horizontal principal (route)
+  for (let x=1;x<MAP_W-1;x++){ m[9][x]=1; m[10][x]=1; }
+
+  // Village (haut-gauche)
+  // Maison du joueur (5x4) autour de (4..8, 3..6)
+  for (let x=4;x<=9;x++){ m[3][x]=6; m[4][x]=6; }        // toit
+  for (let x=4;x<=9;x++){ m[5][x]=5; m[6][x]=5; }        // mur
+  m[6][6]=7; m[6][7]=7;                                   // porte/déco
+  // Centre de soin (4..8, 5..8) — autre bâtiment
+  for (let x=13;x<=18;x++){ m[3][x]=6; m[4][x]=6; }
+  for (let x=13;x<=18;x++){ m[5][x]=5; m[6][x]=5; }
+  m[6][15]=7; m[6][16]=7;
+
+  // Zone de haute herbe (bas-droite)
+  for (let y=12;y<24;y++){
+    for (let x=22;x<36;x++){
+      if ((x+y)%3 !== 0) m[y][x]=4;
+    }
+  }
+  // Petite rivière d'eau (colonne) qui coupe le bas
+  for (let y=13;y<26;y++){ m[y][12]=2; m[y][13]=2; }
+  // Pont (chemin) sur la rivière
+  for (let y=15;y<=17;y++){ m[y][12]=1; m[y][13]=1; }
+
+  // Barrières décoratives
+  for (let x=2;x<=8;x++){ m[8][x]=8; }
+  for (let x=13;x<=18;x++){ m[8][x]=8; }
+
+  // Fleurs
+  m[12][3]=0; // déco spéciale gérée au rendu
+  // (les fleurs sont dessinées selon une grille pseudo-aléatoire, pas de tuile)
+
+  return m;
+}
+const MAP = buildMap();
+
+// Collision : la tuile est-elle bloquante ?
+function isSolid(tx, ty) {
+  if (tx<0||ty<0||tx>=MAP_W||ty>=MAP_H) return true;
+  const t = MAP[ty][tx];
+  return t===2 || t===3 || t===5 || t===6 || t===8;
+}
+
+/* =========================================================================
+   SPRITES (dessin procédural Canvas — pas d'images externes)
+   ========================================================================= */
+
+// --- Dessin d'une créature selon son espèce (petit sprite 40x40) ---
+function drawCreature(x, y, speciesKey, size=40, facing=1, t=0) {
+  const sp = SPECIES[speciesKey];
+  const c1 = sp.color, c2 = sp.color2;
+  const px = (dx,dy,w,h,col)=>{ ctx.fillStyle=col; ctx.fillRect(x+dx,y+dy,w,h); };
+
+  // corps
+  px(6,16,size-12,size-20, c1);
+  px(8,12,size-16,10, c1);
+  // ventre
+  px(10,22,size-20,size-26, c2);
+
+  // pattes
+  px(8,size-6,6,6, c1);
+  px(size-14,size-6,6,6, c1);
+
+  // oreilles / cornes
+  px(8,6,6,8,c1); px(size-14,6,6,8,c1);
+
+  // yeux
+  const blink = (Math.sin(t*0.01)*0.5+0.5) > 0.15;
+  if (blink){
+    px(14,18,4,4,'#ffffff'); px(14,18,4,4,'#000');
+    px(size-18,18,4,4,'#ffffff'); px(size-18,18,4,4,'#000');
+  } else {
+    px(14,20,4,2,'#000'); px(size-18,20,4,2,'#000');
+  }
+  // bouche
+  px(size/2-3, 26, 6, 2, '#3a1010');
+
+  // queue décorative selon type
+  if (sp.type==='Feu'){
+    px(size-2, 14, 6, 6, '#ff8a3a');
+    px(size+2, 16, 4, 4, '#ffd84a');
+  } else if (sp.type==='Eau'){
+    px(size-2, 16, 6, 4, '#7fd4ff');
+  } else if (sp.type==='Plante'){
+    px(size-2, 10, 5, 8, '#7ddc5b');
+  } else if (sp.type==='Électrik'){
+    px(size-2, 12, 5, 5, '#fff36b');
+  }
+}
+
+// --- Sprite joueur 4 directions (16x16) ---
+function drawPlayer(x, y, dir, frame) {
+  const px=(dx,dy,w,h,c)=>{ ctx.fillStyle=c; ctx.fillRect(x+dx,y+dy,w,h); };
+  // ombre
+  ctx.fillStyle = COL.shadow;
+  ctx.beginPath(); ctx.ellipse(x+8,y+15,7,3,0,0,Math.PI*2); ctx.fill();
+
+  // corps (tunique)
+  px(4,7,8,6,'#3b6ee0');
+  // jambes (alternance)
+  if (frame===0){ px(4,13,3,3,'#2a3a6a'); px(9,13,3,3,'#2a3a6a'); }
+  else { px(4,13,3,4,'#2a3a6a'); px(9,13,3,2,'#2a3a6a'); }
+  // tête
+  px(5,2,6,5,'#ffcc99');
+  // casquette / cheveux
+  px(5,1,6,2,'#8b3a3a');
+  // orientation (indice visage)
+  if (dir==='down'){
+    px(6,4,1,1,'#000'); px(9,4,1,1,'#000');
+  } else if (dir==='up'){
+    px(5,2,6,3,'#8b3a3a');
+  } else if (dir==='left'){
+    px(5,4,1,1,'#000');
+  } else if (dir==='right'){
+    px(9,4,1,1,'#000');
+  }
+}
+
+// --- PNJ ---
+function drawNPC(x, y, color='#b05a5a') {
+  const px=(dx,dy,w,h,c)=>{ ctx.fillStyle=c; ctx.fillRect(x+dx,y+dy,w,h); };
+  ctx.fillStyle = COL.shadow;
+  ctx.beginPath(); ctx.ellipse(x+8,y+15,7,3,0,0,Math.PI*2); ctx.fill();
+  px(4,7,8,6,color);
+  px(4,13,3,3,'#333'); px(9,13,3,3,'#333');
+  px(5,2,6,5,'#ffcc99');
+  px(5,1,6,2,'#222');
+  px(6,4,1,1,'#000'); px(9,4,1,1,'#000');
+}
+
+/* =========================================================================
+   UI : boîte de dialogue, barre de vie, etc.
+   ========================================================================= */
+function drawDialogBox(text, showArrow=true, y=H-58, h=52) {
+  const x=6, w=W-12;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x,y,w,h,6,true,true);
+  ctx.fillStyle = COL.uiTxt;
+  ctx.font = '9px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  wrapText(text, x+8, y+8, w-16, 12);
+  if (showArrow){
+    const blink = Math.floor(Date.now()/400)%2===0;
+    if (blink){
+      ctx.fillStyle = COL.uiAccent;
+      ctx.beginPath();
+      const ax = x+w-14, ay=y+h-12;
+      ctx.moveTo(ax,ay); ctx.lineTo(ax+8,ay); ctx.lineTo(ax+4,ay+5);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+}
+
+function roundRect(x,y,w,h,r,fill,stroke){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+  if (fill) ctx.fill();
+  if (stroke) ctx.stroke();
+}
+
+function wrapText(text, x, y, maxW, lineH) {
+  const words = text.split(' ');
+  let line = '';
+  let curY = y;
+  for (const w of words){
+    const test = line ? line+' '+w : w;
+    if (ctx.measureText(test).width > maxW){
+      ctx.fillText(line, x, curY);
+      line = w;
+      curY += lineH;
+    } else {
+      line = test;
+    }
+  }
+  if (line) ctx.fillText(line, x, curY);
+}
+
+function drawHpBar(x, y, w, h, cur, max) {
+  ctx.fillStyle = '#3a3a4a';
+  ctx.fillRect(x-1,y-1,w+2,h+2);
+  ctx.fillStyle = '#111';
+  ctx.fillRect(x,y,w,h);
+  const ratio = Math.max(0, cur/max);
+  let col = '#4ad24a';
+  if (ratio < 0.5) col = '#e8c73b';
+  if (ratio < 0.2) col = '#e8563b';
+  ctx.fillStyle = col;
+  ctx.fillRect(x, y, Math.round(w*ratio), h);
+}
+
+function drawXpBar(x, y, w, h, cur, max) {
+  ctx.fillStyle='#111'; ctx.fillRect(x,y,w,h);
+  ctx.fillStyle='#3b8ce8';
+  ctx.fillRect(x,y, Math.round(w*Math.max(0,cur)/max), h);
+}
+
+/* =========================================================================
+   AUDIO (Web Audio API — bips discrets)
+   ========================================================================= */
+let audioCtx = null, muted = false;
+function beep(freq=440, dur=0.06, type='square', vol=0.05) {
+  if (muted) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = vol;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    o.stop(audioCtx.currentTime + dur);
+  } catch(e){}
+}
+document.getElementById('mute').addEventListener('click', (e)=>{
+  muted = !muted;
+  e.target.textContent = muted ? '🔇' : '🔊';
+});
+
+/* =========================================================================
+   3) ÉTAT DU JOUEUR & SAUVEGARDE
+   ========================================================================= */
+const SAVE_KEY = 'monsterquest_ds_v1';
+
+function makeMonster(speciesKey, level) {
+  const sp = SPECIES[speciesKey];
+  const m = {
+    species: speciesKey,
+    name: sp.name,
+    type: sp.type,
+    level: level,
+    xp: 0,
+    xpNext: level*10 + 10,
+    hp: 0, maxHp: 0,
+    atk: 0, def: 0, spd: 0,
+    moves: sp.moves.map(k => ({ key:k, pp: MOVES[k].pp, maxPp: MOVES[k].pp }))
+  };
+  computeStats(m);
+  m.hp = m.maxHp;
+  return m;
+}
+
+function computeStats(m) {
+  const b = SPECIES[m.species].base;
+  const lv = m.level;
+  m.maxHp = Math.floor((2*b.hp*lv)/100) + lv + 10;
+  m.atk   = Math.floor((2*b.atk*lv)/100) + 5;
+  m.def   = Math.floor((2*b.def*lv)/100) + 5;
+  m.spd   = Math.floor((2*b.spd*lv)/100) + 5;
+}
+
+const player = {
+  name:'Alex',
+  x: 6*TILE + 8,
+  y: 7*TILE + 8,
+  dir:'down',
+  frame:0,
+  frameTime:0,
+  moving:false,
+  moveProgress:0,
+  targetX:0, targetY:0,
+  stepCount:0,
+  party: [],
+  bag: { potion:3, superpotion:1, ball:5 },
+  money: 500
+};
+
+// Sauvegarde (simplifiée : équipe + sac + position)
+function saveGame() {
+  const data = {
+    x: player.x, y: player.y, dir: player.dir,
+    bag: player.bag, money: player.money,
+    party: player.party.map(m => ({
+      species:m.species, name:m.name, level:m.level, xp:m.xp, xpNext:m.xpNext,
+      hp:m.hp, maxHp:m.maxHp, atk:m.atk, def:m.def, spd:m.spd,
+      moves:m.moves
+    }))
+  };
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(data)); } catch(e){}
+}
+function loadGame() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return false;
+    const d = JSON.parse(raw);
+    player.x = d.x; player.y = d.y; player.dir = d.dir||'down';
+    player.bag = d.bag; player.money = d.money;
+    player.party = d.party.map(m => ({...m, moves: m.moves.map(x=>({...x}))}));
+    return player.party.length > 0;
+  } catch(e){ return false; }
+}
+
+/* =========================================================================
+   4) MACHINE À ÉTATS
+   ========================================================================= */
+const STATE = {
+  TITLE:'TITLE', STARTER:'STARTER', OVERWORLD:'OVERWORLD',
+  BATTLE:'BATTLE', DIALOG:'DIALOG', MENU:'MENU', HEAL:'HEAL'
+};
+let state = STATE.TITLE;
+
+// Contexte de dialogue
+let dialog = { lines:[], idx:0, onEnd:null };
+
+// Contexte de combat
+let battle = null;
+
+// Menu en overworld
+let menu = { open:false, cursor:0, sub:null };
+
+// Timer global pour animations
+let globalT = 0;
+
+/* =========================================================================
+   ENTRÉES
+   ========================================================================= */
+const keys = {};
+const keyMap = {
+  ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
+  z:'up', q:'left', s:'down', d:'right', w:'up',
+  Z:'up', Q:'left', S:'down', D:'right', W:'up'
+};
+window.addEventListener('keydown', (e)=>{
+  const k = keyMap[e.key];
+  if (k) { keys[k] = true; e.preventDefault(); }
+  if (e.key==='Enter' || e.key===' '){ keys.confirm = true; e.preventDefault(); }
+  if (e.key==='Escape' || e.key==='x' || e.key==='X'){ keys.cancel = true; e.preventDefault(); }
+});
+window.addEventListener('keyup', (e)=>{
+  const k = keyMap[e.key];
+  if (k) keys[k] = false;
+  if (e.key==='Enter' || e.key===' '){ keys.confirm = false; }
+  if (e.key==='Escape' || e.key==='x' || e.key==='X'){ keys.cancel = false; }
+});
+function consumeConfirm(){ if(keys.confirm){ keys.confirm=false; return true;} return false; }
+function consumeCancel(){ if(keys.cancel){ keys.cancel=false; return true;} return false; }
+
+/* =========================================================================
+   TRANSITIONS (fondu)
+   ========================================================================= */
+let fade = { active:false, alpha:0, dir:1, onMid:null, speed:0.08 };
+function startFade(onMid, dir=1) {
+  fade = { active:true, alpha:0, dir:dir, onMid, speed:0.12 };
+}
+function updateFade(dt) {
+  if (!fade.active) return;
+  fade.alpha += fade.dir * fade.speed * (dt/16);
+  if (fade.dir===1 && fade.alpha>=1){
+    fade.alpha = 1;
+    if (fade.onMid){ const cb = fade.onMid; fade.onMid=null; cb(); }
+    fade.dir = -1;
+  } else if (fade.dir===-1 && fade.alpha<=0){
+    fade.alpha = 0; fade.active = false;
+  }
+}
+function drawFade() {
+  if (!fade.active) return;
+  ctx.fillStyle = `rgba(0,0,0,${fade.alpha})`;
+  ctx.fillRect(0,0,W,H);
+}
+
+/* =========================================================================
+   OVERWORLD : update
+   ========================================================================= */
+function updateOverworld(dt) {
+  // Menu
+  if (menu.open) { updateMenu(); return; }
+
+  // Dialogue actif
+  if (state===STATE.DIALOG) return;
+
+  if (player.moving) {
+    player.moveProgress += dt;
+    const t = Math.min(1, player.moveProgress / 140);
+    player.x = player.targetX * t + player.x * (1-t); // placeholder, recalé ci-dessous
+    // On calcule proprement :
+    player._interp = t;
+    const p = player._from;
+    player.x = p.x + (player.targetX - p.x) * t;
+    player.y = p.y + (player.targetY - p.y) * t;
+    if (t >= 1){
+      player.moving = false;
+      player.x = player.targetX;
+      player.y = player.targetY;
+      onStepDone();
+    }
+    return;
+  }
+
+  // Déplacement directionnel
+  let dx=0, dy=0;
+  if (keys.up) { dy=-1; player.dir='up'; }
+  else if (keys.down) { dy=1; player.dir='down'; }
+  else if (keys.left) { dx=-1; player.dir='left'; }
+  else if (keys.right) { dx=1; player.dir='right'; }
+
+  if ((dx||dy)){
+    // Aligner sur la grille
+    const tx = Math.floor(player.x/TILE);
+    const ty = Math.floor(player.y/TILE);
+    const nx = tx + dx, ny = ty + dy;
+
+    // Collisions
+    if (isSolid(nx, ny) || npcAt(nx,ny)) {
+      beep(120,0.04,'square',0.03);
+      return;
+    }
+
+    // Démarre le pas
+    player._from = { x: player.x, y: player.y };
+    player.targetX = nx*TILE + 8;
+    player.targetY = ny*TILE + 8;
+    player.moveProgress = 0;
+    player.moving = true;
+    player.stepCount++;
+    // Animation frame
+    player.frame = player.frame===0 ? 1 : 0;
+
+    // Interaction avec PNJ devant
+    if (dx||dy){
+      const frontNpc = npcAt(nx,ny);
+      if (frontNpc) { /* collision déjà gérée */ }
+    }
+  }
+
+  // Interaction PNJ / panneau devant
+  if (consumeConfirm()){
+    const tx = Math.floor(player.x/TILE);
+    const ty = Math.floor(player.y/TILE);
+    let fx=tx, fy=ty;
+    if (player.dir==='up') fy--;
+    if (player.dir==='down') fy++;
+    if (player.dir==='left') fx--;
+    if (player.dir==='right') fx++;
+
+    const npc = npcAt(fx,fy);
+    if (npc) { interactNPC(npc); return; }
+    if (SIGN.x===fx && SIGN.y===fy) { openDialog([SIGN.text]); return; }
+  }
+
+  // Ouvrir le menu avec Échap en overworld
+  if (consumeCancel()) {
+    menu.open = true; menu.cursor = 0; menu.sub = null;
+    beep(600,0.05);
+  }
+}
+
+function npcAt(tx,ty){
+  for (const n of NPCS) if (n.x===tx && n.y===ty) return n;
+  return null;
+}
+
+function onStepDone() {
+  const tx = Math.floor(player.x/TILE);
+  const ty = Math.floor(player.y/TILE);
+  const tile = MAP[ty] && MAP[ty][tx];
+  if (tile === 4){ // haute herbe
+    if (Math.random() < ENCOUNTER_RATE){
+      triggerWildEncounter();
+    }
+  }
+}
+
+function interactNPC(npc) {
+  if (npc.heal) {
+    openDialog(npc.dialogue, ()=>{
+      // soigner
+      for (const m of player.party){ m.hp = m.maxHp; m.moves.forEach(mv=>mv.pp=mv.maxPp); }
+      beep(880,0.1,'sine',0.06); setTimeout(()=>beep(1100,0.1,'sine',0.06),120);
+      openDialog(["Ton équipe est entièrement soignée !"], ()=>{ saveGame(); state=STATE.OVERWORLD; });
+    });
+  } else if (npc.trainer){
+    openDialog(npc.dialogue, ()=>{
+      startTrainerBattle(npc);
+    });
+  } else {
+    openDialog(npc.dialogue);
+  }
+}
+
+/* =========================================================================
+   DIALOGUE
+   ========================================================================= */
+function openDialog(lines, onEnd=null) {
+  dialog.lines = lines.slice();
+  dialog.idx = 0;
+  dialog.onEnd = onEnd;
+  state = STATE.DIALOG;
+  beep(700,0.05,'square',0.04);
+}
+function updateDialog() {
+  if (consumeConfirm()){
+    dialog.idx++;
+    beep(800,0.04);
+    if (dialog.idx >= dialog.lines.length){
+      const cb = dialog.onEnd;
+      dialog.onEnd = null;
+      state = STATE.OVERWORLD;
+      if (cb) cb();
+    }
+  }
+}
+
+/* =========================================================================
+   MENU OVERWORLD
+   ========================================================================= */
+const MENU_ITEMS = ['Équipe','Sac','Sauvegarder','Fermer'];
+function updateMenu() {
+  if (consumeCancel()){ menu.open=false; beep(400,0.05); return; }
+  if (menu.sub==='team'){
+    if (consumeCancel()){ menu.sub=null; }
+    return;
+  }
+  if (menu.sub==='bag'){
+    if (consumeCancel()){ menu.sub=null; }
+    return;
+  }
+  if (keys.up){ menu.cursor=(menu.cursor+MENU_ITEMS.length-1)%MENU_ITEMS.length; keys.up=false; beep(700,0.03); }
+  if (keys.down){ menu.cursor=(menu.cursor+1)%MENU_ITEMS.length; keys.down=false; beep(700,0.03); }
+  if (consumeConfirm()){
+    const it = MENU_ITEMS[menu.cursor];
+    if (it==='Équipe') menu.sub='team';
+    else if (it==='Sac') menu.sub='bag';
+    else if (it==='Sauvegarder'){ saveGame(); openDialog(["Partie sauvegardée !"]); }
+    else if (it==='Fermer') menu.open=false;
+    beep(900,0.05);
+  }
+}
+function drawMenu() {
+  const x=W-96, y=10, w=88, h=80;
+  ctx.fillStyle=COL.uiBg; ctx.strokeStyle=COL.uiBorder; ctx.lineWidth=2;
+  roundRect(x,y,w,h,6,true,true);
+  ctx.fillStyle=COL.uiTxt;
+  ctx.font='9px "Courier New",monospace';
+  ctx.textBaseline='top';
+  MENU_ITEMS.forEach((it,i)=>{
+    const yy = y+8+i*14;
+    if (i===menu.cursor) ctx.fillStyle=COL.uiAccent; else ctx.fillStyle=COL.uiTxt;
+    ctx.fillText((i===menu.cursor?'> ':'  ')+it, x+8, yy);
+  });
+
+  if (menu.sub==='team'){
+    const bx=6, by=10, bw=120, bh=100;
+    ctx.fillStyle=COL.uiBg; ctx.strokeStyle=COL.uiBorder;
+    roundRect(bx,by,bw,bh,6,true,true);
+    ctx.fillStyle=COL.uiTxt;
+    ctx.fillText("ÉQUIPE", bx+6, by+6);
+    player.party.forEach((m,i)=>{
+      const yy=by+22+i*16;
+      ctx.fillStyle = m.hp>0?'#1b1b2a':'#999';
+      ctx.fillText(`${m.name} N.${m.level} ${m.hp}/${m.maxHp}`, bx+6, yy);
+    });
+  }
+  if (menu.sub==='bag'){
+    const bx=6, by=10, bw=120, bh=100;
+    ctx.fillStyle=COL.uiBg; ctx.strokeStyle=COL.uiBorder;
+    roundRect(bx,by,bw,bh,6,true,true);
+    ctx.fillStyle=COL.uiTxt;
+    ctx.fillText("SAC", bx+6, by+6);
+    let i=0;
+    for (const k in player.bag){
+      if (player.bag[k]<=0) continue;
+      ctx.fillText(`${ITEMS[k].name} x${player.bag[k]}`, bx+6, by+22+i*14);
+      i++;
+    }
+  }
+}
+
+/* =========================================================================
+   RENCONTRE SAUVAGE & COMBAT
+   ========================================================================= */
+const WILD_POOL = ['ronchon','mandibul','voltigre','sylverbe','aquafin','flamillon'];
+
+function triggerWildEncounter() {
+  const key = WILD_POOL[Math.floor(Math.random()*WILD_POOL.length)];
+  const lvl = 3 + Math.floor(Math.random()*4); // 3-6
+  const enemy = makeMonster(key, lvl);
+  startBattle(enemy, false);
+}
+
+function startTrainerBattle(npc) {
+  const enemyTeam = npc.team.map(k => makeMonster(k, 6));
+  startBattle(enemyTeam[0], true, enemyTeam, npc);
+}
+
+function startBattle(enemy, isTrainer=false, team=null, trainer=null) {
+  startFade(()=>{
+    const myActive = player.party.find(m=>m.hp>0) || player.party[0];
+    battle = {
+      enemy: enemy,
+      enemyTeam: team || [enemy],
+      enemyIndex: 0,
+      isTrainer,
+      trainer,
+      myActive,
+      phase: 'intro',      // intro -> menu -> ... -> end
+      menuCursor: 0,
+      moveCursor: 0,
+      sub: null,           // 'moves','bag','team'
+      message: '',
+      messageTimer: 0,
+      pendingAction: null,
+      enemyHpDisplay: enemy.hp,
+      myHpDisplay: myActive.hp,
+      shakeEnemy: 0, shakeMe: 0,
+      flashEnemy: 0, flashMe: 0,
+      animTimer: 0,
+      queue: [],
+      endResult: null,
+      turnLocked: false
+    };
+    state = STATE.BATTLE;
+    beep(520,0.08,'sine',0.05);
+    setTimeout(()=>beep(660,0.08,'sine',0.05),90);
+    battle.message = isTrainer
+      ? `${trainer.name} veut se battre !`
+      : `Un ${enemy.name} sauvage apparaît !`;
+    battle.queue.push({ type:'wait', ms:900 });
+    battle.queue.push({ type:'enemySendOut' });
+  });
+}
+
+// File d'actions simples (pour les messages)
+function processBattleQueue(dt) {
+  if (!battle || battle.queue.length===0) return false;
+  const act = battle.queue[0];
+  if (act.type==='wait'){
+    act.ms -= dt;
+    if (act.ms <= 0){ battle.queue.shift(); }
+    return true;
+  }
+  if (act.type==='enemySendOut'){
+    battle.queue.shift();
+    battle.enemyHpDisplay = battle.enemy.hp;
+    battle.phase = 'menu';
+    battle.message = 'Que fait ' + battle.myActive.name + ' ?';
+    return true;
+  }
+  if (act.type==='msg'){
+    battle.message = act.text;
+    act.ms -= dt;
+    if (act.ms <= 0){ battle.queue.shift(); if (act.cb) act.cb(); }
+    return true;
+  }
+  return false;
+}
+
+function battleMsg(text, ms=1000, cb=null) {
+  battle.queue.push({ type:'msg', text, ms, cb });
+}
+
+function updateBattle(dt) {
+  if (!battle) return;
+
+  // Animations
+  battle.animTimer += dt;
+  if (battle.shakeEnemy>0) battle.shakeEnemy -= dt;
+  if (battle.shakeMe>0) battle.shakeMe -= dt;
+  if (battle.flashEnemy>0) battle.flashEnemy -= dt;
+  if (battle.flashMe>0) battle.flashMe -= dt;
+
+  // Barres qui descendent progressivement
+  if (battle.enemyHpDisplay > battle.enemy.hp){
+    battle.enemyHpDisplay = Math.max(battle.enemy.hp, battle.enemyHpDisplay - dt*0.05);
+  }
+  if (battle.myHpDisplay > battle.myActive.hp){
+    battle.myHpDisplay = Math.max(battle.myActive.hp, battle.myHpDisplay - dt*0.05);
+  }
+  if (battle.enemyHpDisplay < battle.enemy.hp) battle.enemyHpDisplay = battle.enemy.hp;
+  if (battle.myHpDisplay < battle.myActive.hp) battle.myHpDisplay = battle.myActive.hp;
+
+  // File d'actions
+  if (processBattleQueue(dt)) return;
+
+  // Phase fin
+  if (battle.phase === 'end') {
+    if (consumeConfirm()){ endBattle(); }
+    return;
+  }
+
+  if (battle.phase === 'menu') {
+    handleBattleMenuInput();
+    return;
+  }
+  if (battle.sub === 'moves' || battle.sub === 'bag' || battle.sub === 'team') {
+    handleBattleSubInput();
+    return;
+  }
+}
+
+function handleBattleMenuInput() {
+  const opts = ['ATTAQUE','SAC','ÉQUIPE','FUITE'];
+  if (keys.up || keys.down || keys.left || keys.right){
+    if (keys.up){ battle.menuCursor = (battle.menuCursor+2)%4; keys.up=false; }
+    if (keys.down){ battle.menuCursor = (battle.menuCursor+2)%4; keys.down=false; }
+    if (keys.left){ battle.menuCursor = (battle.menuCursor%2===0)?battle.menuCursor+1:battle.menuCursor-1; keys.left=false; }
+    if (keys.right){ battle.menuCursor = (battle.menuCursor%2===0)?battle.menuCursor+1:battle.menuCursor-1; keys.right=false; }
+    beep(700,0.03);
+  }
+  if (consumeConfirm()){
+    beep(900,0.05);
+    const choice = opts[battle.menuCursor];
+    if (choice==='ATTAQUE'){ battle.sub='moves'; battle.moveCursor=0; }
+    else if (choice==='SAC'){ battle.sub='bag'; battle.moveCursor=0; }
+    else if (choice==='ÉQUIPE'){ battle.sub='team'; battle.moveCursor=0; }
+    else if (choice==='FUITE'){ tryFlee(); }
+  }
+}
+
+function handleBattleSubInput() {
+  if (consumeCancel()){ battle.sub=null; beep(400,0.05); return; }
+
+  if (battle.sub==='moves'){
+    const moves = battle.myActive.moves;
+    if (keys.up){ battle.moveCursor=(battle.moveCursor+moves.length-1)%moves.length; keys.up=false; beep(700,0.03); }
+    if (keys.down){ battle.moveCursor=(battle.moveCursor+1)%moves.length; keys.down=false; beep(700,0.03); }
+    if (consumeConfirm()){
+      const mv = moves[battle.moveCursor];
+      if (mv.pp <= 0){ beep(200,0.1); return; }
+      executeTurn({ type:'move', moveKey: mv.key, move: MOVES[mv.key], ppRef: mv });
+    }
+  }
+  else if (battle.sub==='bag'){
+    const keysBag = Object.keys(player.bag).filter(k=>player.bag[k]>0);
+    if (keysBag.length===0){ battle.sub=null; return; }
+    if (keys.up){ battle.moveCursor=(battle.moveCursor+keysBag.length-1)%keysBag.length; keys.up=false; beep(700,0.03); }
+    if (keys.down){ battle.moveCursor=(battle.moveCursor+1)%keysBag.length; keys.down=false; beep(700,0.03); }
+    if (consumeConfirm()){
+      const key = keysBag[battle.moveCursor];
+      if (ITEMS[key].capture) executeTurn({ type:'capture', itemKey:key });
+      else executeTurn({ type:'heal', itemKey:key });
+    }
+  }
+  else if (battle.sub==='team'){
+    const alive = player.party;
+    if (keys.up){ battle.moveCursor=(battle.moveCursor+alive.length-1)%alive.length; keys.up=false; beep(700,0.03); }
+    if (keys.down){ battle.moveCursor=(battle.moveCursor+1)%alive.length; keys.down=false; beep(700,0.03); }
+    if (consumeConfirm()){
+      const target = alive[battle.moveCursor];
+      if (target === battle.myActive || target.hp<=0){ beep(200,0.1); return; }
+      battle.sub = null;
+      battle.phase = 'busy';
+      battleMsg(`${battle.myActive.name} rentre !`, 700, ()=>{
+        battle.myActive = target;
+        battle.myHpDisplay = target.hp;
+        battleMsg(`À toi, ${target.name} !`, 800, ()=> enemyTurn() );
+      });
+    }
+  }
+}
+
+function tryFlee() {
+  if (battle.isTrainer){
+    battle.sub=null; battle.phase='busy';
+    battleMsg("Impossible de fuir un combat de dresseur !", 1200, ()=>{ battle.phase='menu'; });
+    return;
+  }
+  battle.sub=null; battle.phase='busy';
+  const chance = 0.7;
+  if (Math.random() < chance){
+    battleMsg("Vous prenez la fuite !", 900, ()=>{
+      battle.phase='end'; battle.endResult='flee';
+    });
+  } else {
+    battleMsg("Impossible de fuir !", 900, ()=> enemyTurn() );
+  }
+}
+
+/* =========================================================================
+   LOGIQUE DE TOUR
+   ========================================================================= */
+function executeTurn(playerAction) {
+  battle.sub = null;
+  battle.phase = 'busy';
+
+  // Si le joueur change de monstre (déjà géré) ou utilise un objet
+  if (playerAction.type === 'heal'){
+    useHealItem(playerAction.itemKey);
+    return;
+  }
+  if (playerAction.type === 'capture'){
+    tryCapture(playerAction.itemKey);
+    return;
+  }
+
+  // Sinon, tour normal : joueur + ennemi, ordre selon vitesse
+  const mySpeed = battle.myActive.spd;
+  const enSpeed = battle.enemy.spd;
+  const playerFirst = mySpeed >= enSpeed;
+
+  if (playerFirst){
+    doPlayerMove(playerAction);
+  } else {
+    enemyTurn(() => doPlayerMove(playerAction));
+  }
+}
+
+function doPlayerMove(action) {
+  action.ppRef.pp--;
+  const attacker = battle.myActive;
+  const defender = battle.enemy;
+
+  battleMsg(`${attacker.name} utilise ${action.move.name} !`, 800, ()=>{
+    battle.shakeEnemy = 300;
+    battle.flashEnemy = 250;
+    beep(attacker.type==='Feu'?340: attacker.type==='Eau'?260: attacker.type==='Électrik'?520:200, 0.08,'sawtooth',0.05);
+
+    const result = calcDamage(attacker, defender, action.move);
+    defender.hp = Math.max(0, defender.hp - result.damage);
+
+    if (result.eff > 1) battleMsg("C'est super efficace !", 700, afterPlayerAttack);
+    else if (result.eff < 1) battleMsg("Ce n'est pas très efficace...", 700, afterPlayerAttack);
+    else battleMsg("", 200, afterPlayerAttack);
+  });
+}
+
+function afterPlayerAttack() {
+  if (battle.enemy.hp <= 0) {
+    battleMsg(`${battle.enemy.name} est K.O. !`, 900, ()=>{
+      grantXp(battle.myActive, battle.enemy);
+    });
+  } else {
+    enemyTurn();
+  }
+}
+
+function enemyTurn(after=null) {
+  if (battle.enemy.hp <= 0){ if(after) after(); return; }
+  const attacker = battle.enemy;
+  const defender = battle.myActive;
+  const moveKey = attacker.moves[Math.floor(Math.random()*attacker.moves.length)].key;
+  const move = MOVES[moveKey];
+
+  battleMsg(`${attacker.name} utilise ${move.name} !`, 800, ()=>{
+    battle.shakeMe = 300;
+    battle.flashMe = 250;
+    beep(220,0.08,'sawtooth',0.05);
+
+    const result = calcDamage(attacker, defender, move);
+    defender.hp = Math.max(0, defender.hp - result.damage);
+
+    if (result.eff > 1) battleMsg("C'est super efficace !", 700, afterEnemyAttack);
+    else if (result.eff < 1) battleMsg("Ce n'est pas très efficace...", 700, afterEnemyAttack);
+    else battleMsg("", 200, afterEnemyAttack);
+  });
+
+  function afterEnemyAttack(){
+    if (defender.hp <= 0){
+      battleMsg(`${defender.name} est K.O. !`, 900, ()=>{
+        if (after) after();
+        else handleMyKo();
+      });
+    } else {
+      if (after) after();
+      else { battle.phase='menu'; battle.message = `Que fait ${battle.myActive.name} ?`; }
+    }
+  }
+}
+
+function handleMyKo() {
+  const alive = player.party.some(m=>m.hp>0);
+  if (!alive){
+    battleMsg("Vous n'avez plus de monstres en état de combattre...", 1200, ()=>{
+      battleMsg("Vous retournez au Centre de Soin...", 1200, ()=>{
+        // soin + retour
+        for (const m of player.party){ m.hp = m.maxHp; m.moves.forEach(mv=>mv.pp=mv.maxPp); }
+        player.x = 15*TILE + 8; player.y = 7*TILE + 8; player.dir='down';
+        battle.phase='end'; battle.endResult='lose';
+      });
+    });
+  } else {
+    battle.phase = 'team'; // force le choix
+    battle.sub = null; battle.phase='menu';
+    battleMsg("Choisissez un autre monstre !", 900, ()=>{
+      battle.sub = 'team'; battle.moveCursor = 0;
+    });
+  }
+}
+
+// Formule de dégâts inspirée de Pokémon
+function calcDamage(attacker, defender, move) {
+  const L = attacker.level;
+  const P = move.power;
+  const A = attacker.atk;
+  const D = defender.def;
+  const base = Math.floor(Math.floor(Math.floor(2*L/5 + 2) * P * A / D) / 50) + 2;
+  // Efficacité de type
+  const chart = TYPE_CHART[move.type] || {};
+  const eff = chart[defender.type] !== undefined ? chart[defender.type] : 1;
+  // STAB
+  const stab = (move.type === attacker.type) ? 1.5 : 1;
+  // Aléatoire 0.85..1.0
+  const rand = 0.85 + Math.random()*0.15;
+  const dmg = Math.max(1, Math.floor(base * eff * stab * rand));
+  return { damage: dmg, eff };
+}
+
+function grantXp(mon, enemy) {
+  const gain = Math.floor(enemy.level * 8 + 10);
+  mon.xp += gain;
+  battleMsg(`${mon.name} gagne ${gain} XP !`, 900, ()=>{
+    if (mon.xp >= mon.xpNext){
+      mon.xp -= mon.xpNext;
+      mon.level++;
+      mon.xpNext = mon.level*10 + 10;
+      const oldMax = mon.maxHp;
+      computeStats(mon);
+      mon.hp += (mon.maxHp - oldMax);
+      battleMsg(`${mon.name} monte au niveau ${mon.level} !`, 1200, afterVictory);
+      beep(880,0.1,'sine',0.06); setTimeout(()=>beep(1100,0.12,'sine',0.06),100);
+    } else {
+      afterVictory();
+    }
+  });
+}
+
+function afterVictory() {
+  if (battle.isTrainer){
+    battle.enemyIndex++;
+    if (battle.enemyIndex < battle.enemyTeam.length){
+      battle.enemy = battle.enemyTeam[battle.enemyIndex];
+      battle.enemyHpDisplay = battle.enemy.hp;
+      battleMsg(`${battle.trainer.name} envoie ${battle.enemy.name} !`, 1000, ()=>{
+        battle.phase = 'menu';
+        battle.message = `Que fait ${battle.myActive.name} ?`;
+      });
+      return;
+    }
+    battleMsg("Vous avez gagné le combat !", 1200, ()=>{
+      battle.phase='end'; battle.endResult='win';
+    });
+  } else {
+    battleMsg("Victoire !", 1000, ()=>{
+      battle.phase='end'; battle.endResult='win';
+    });
+  }
+}
+
+function useHealItem(key) {
+  const item = ITEMS[key];
+  if (player.bag[key] <= 0){ battle.sub=null; battle.phase='menu'; return; }
+  const mon = battle.myActive;
+  if (mon.hp >= mon.maxHp){
+    battleMsg("Les PV sont déjà au maximum !", 900, ()=>{
+      battle.sub='bag'; battle.phase='menu';
+    });
+    return;
+  }
+  player.bag[key]--;
+  const heal = Math.min(item.heal, mon.maxHp - mon.hp);
+  mon.hp += heal;
+  battleMsg(`${mon.name} récupère ${heal} PV !`, 1000, ()=>{
+    enemyTurn();
+  });
+  beep(880,0.1,'sine',0.06);
+}
+
+function tryCapture(key) {
+  if (player.bag[key] <= 0){ battle.sub=null; battle.phase='menu'; return; }
+  if (battle.isTrainer){
+    battleMsg("Impossible de capturer le monstre d'un dresseur !", 1000, ()=>{
+      battle.phase='menu'; battle.message = `Que fait ${battle.myActive.name} ?`;
+    });
+    return;
+  }
+  player.bag[key]--;
+  const target = battle.enemy;
+  const hpRatio = target.hp / target.maxHp;
+  // Taux de capture : plus les PV sont bas, plus c'est facile
+  let rate = 0.25 + (1 - hpRatio) * 0.55;
+  if (hpRatio < 0.2) rate = 0.85;
+  const success = Math.random() < rate;
+
+  battleMsg(`Vous lancez une ${ITEMS[key].name} !`, 800, ()=>{
+    beep(600,0.08,'square',0.05);
+    if (success){
+      battleMsg(`Capture réussie ! ${target.name} rejoint votre équipe !`, 1300, ()=>{
+        if (player.party.length < 6){
+          player.party.push(target);
+        } else {
+          battleMsg("Équipe pleine ! Le monstre s'échappe...", 1200, ()=>{
+            battle.phase='end'; battle.endResult='flee';
+          });
+          return;
+        }
+        battle.phase='end'; battle.endResult='capture';
+      });
+    } else {
+      battleMsg(`Oh non ! ${target.name} s'est échappé !`, 1000, ()=>{
+        enemyTurn();
+      });
+    }
+  });
+  beep(440,0.08,'square',0.05);
+}
+
+function endBattle() {
+  const res = battle.endResult;
+  startFade(()=>{
+    battle = null;
+    state = STATE.OVERWORLD;
+    player.moving = false;
+    if (res === 'lose') saveGame();
+    else saveGame();
+  });
+}
+
+/* =========================================================================
+   RENDU — TITLE
+   ========================================================================= */
+function drawTitle() {
+  // Fond dégradé
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#1d3a7a');
+  g.addColorStop(1,'#0a1a3a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // Étoiles
+  for (let i=0;i<40;i++){
+    const x = (i*53)%W, y = (i*37)%(H*0.6);
+    ctx.fillStyle = 'rgba(255,255,255,'+(0.3+0.6*Math.sin(globalT*0.002+i))+')';
+    ctx.fillRect(x,y,1,1);
+  }
+
+  // Titre
+  ctx.fillStyle = '#ffd84a';
+  ctx.font = 'bold 24px "Courier New",monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText("MONSTER", W/2, 50);
+  ctx.fillStyle = '#ff7ab0';
+  ctx.fillText("QUEST", W/2, 78);
+  ctx.fillStyle = '#fff';
+  ctx.font = '10px "Courier New",monospace';
+  ctx.fillText("— Édition DS —", W/2, 100);
+
+  // Instructions
+  ctx.fillStyle = '#cfe8ff';
+  ctx.font = '9px "Courier New",monospace';
+  const blink = Math.floor(globalT/500)%2===0;
+  if (blink) ctx.fillText("Appuyez sur ENTRÉE", W/2, 140);
+  ctx.fillStyle = '#88a';
+  ctx.fillText("ZQSD/Flèches · Entrée · Échap", W/2, 170);
+  ctx.textAlign = 'left';
+
+  // Petit monstre décoratif
+  drawCreature(W/2-20, 116, 'flamillon', 40, 1, globalT);
+}
+
+/* =========================================================================
+   RENDU — SÉLECTION STARTER
+   ========================================================================= */
+let starterCursor = 0;
+const STARTERS = ['flamillon','aquafin','sylverbe'];
+function updateStarter() {
+  if (keys.left || keys.right){
+    starterCursor = (starterCursor + (keys.left?-1:1) + STARTERS.length) % STARTERS.length;
+    keys.left = false; keys.right = false; beep(700,0.03);
+  }
+  if (consumeConfirm()){
+    const key = STARTERS[starterCursor];
+    player.party = [ makeMonster(key, 5) ];
+    beep(880,0.1,'sine',0.06); setTimeout(()=>beep(1100,0.1,'sine',0.06),100);
+    startFade(()=>{
+      state = STATE.OVERWORLD;
+      saveGame();
+    });
+  }
+}
+function drawStarter() {
+  ctx.fillStyle = '#1d3a7a';
+  ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#ffd84a';
+  ctx.font = 'bold 12px "Courier New",monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline='middle';
+  ctx.fillText("Choisissez votre starter", W/2, 24);
+  ctx.textAlign = 'left';
+
+  STARTERS.forEach((k,i)=>{
+    const x = 40 + i*70, y = 80;
+    const isSel = i === starterCursor;
+    if (isSel){
+      ctx.strokeStyle='#ffd84a'; ctx.lineWidth=2;
+      ctx.strokeRect(x-24, y-30, 64, 110);
+    }
+    drawCreature(x-18, y-10, k, 40, 1, globalT);
+    ctx.fillStyle='#fff';
+    ctx.font='9px "Courier New",monospace';
+    ctx.textAlign='center';
+    ctx.fillText(SPECIES[k].name, x+4, y+44);
+    ctx.fillStyle = TYPE_COL[SPECIES[k].type];
+    ctx.fillText(SPECIES[k].type, x+4, y+56);
+    ctx.textAlign='left';
+  });
+
+  ctx.fillStyle='#cfe8ff'; ctx.textAlign='center';
+  ctx.fillText("← → pour choisir · ENTRÉE pour valider", W/2, 170);
+  ctx.textAlign='left';
+}
+
+/* =========================================================================
+   RENDU — OVERWORLD (carte + caméra)
+   ========================================================================= */
+let camera = { x:0, y:0 };
+
+function updateCamera() {
+  const targetX = player.x - W/2;
+  const targetY = player.y - H/2;
+  camera.x = Math.max(0, Math.min(MAP_W*TILE - W, targetX));
+  camera.y = Math.max(0, Math.min(MAP_H*TILE - H, targetY));
+}
+
+function drawOverworld() {
+  updateCamera();
+  ctx.save();
+  ctx.translate(-Math.floor(camera.x), -Math.floor(camera.y));
+
+  // Tuiles visibles
+  const startX = Math.floor(camera.x/TILE);
+  const startY = Math.floor(camera.y/TILE);
+  const endX = Math.min(MAP_W, startX + Math.ceil(W/TILE) + 1);
+  const endY = Math.min(MAP_H, startY + Math.ceil(H/TILE) + 1);
+
+  for (let ty=startY; ty<endY; ty++){
+    for (let tx=startX; tx<endX; tx++){
+      drawTile(tx, ty, MAP[ty][tx]);
+    }
+  }
+
+  // PNJ
+  for (const n of NPCS){
+    const nx = n.x*TILE, ny = n.y*TILE;
+    if (n.id==='nurse') drawNPC(nx, ny, '#f2a0c0');
+    else if (n.id==='rival') drawNPC(nx, ny, '#c94a3c');
+    else drawNPC(nx, ny, '#8a6ab8');
+  }
+
+  // Panneau
+  drawSign(SIGN.x*TILE, SIGN.y*TILE);
+
+  // Joueur
+  drawPlayer(player.x-8, player.y-8, player.dir, player.frame);
+
+  ctx.restore();
+
+  // UI par-dessus
+  if (state === STATE.DIALOG && dialog.idx < dialog.lines.length){
+    drawDialogBox(dialog.lines[dialog.idx]);
+  }
+  if (menu.open) drawMenu();
+}
+
+function drawTile(tx, ty, t) {
+  const x = tx*TILE, y = ty*TILE;
+  const t2 = globalT;
+
+  if (t===0){ // herbe
+    ctx.fillStyle = ((tx+ty)%2===0) ? COL.grass1 : COL.grass2;
+    ctx.fillRect(x,y,TILE,TILE);
+    // brins
+    ctx.fillStyle = COL.grass3;
+    ctx.fillRect(x+2,y+4,2,2); ctx.fillRect(x+9,y+10,2,2);
+  }
+  else if (t===1){ // chemin
+    ctx.fillStyle = COL.path;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.dirt2;
+    ctx.fillRect(x+3,y+3,3,3); ctx.fillRect(x+9,y+8,2,2);
+  }
+  else if (t===2){ // eau animée
+    ctx.fillStyle = COL.water1;
+    ctx.fillRect(x,y,TILE,TILE);
+    const wave = Math.sin((t2*0.005) + tx*0.7 + ty*0.5);
+    ctx.fillStyle = wave>0 ? COL.water2 : COL.water3;
+    ctx.fillRect(x, y+4 + Math.sin(t2*0.004+tx)*2, TILE, 2);
+    ctx.fillRect(x, y+10 + Math.sin(t2*0.004+ty)*2, TILE, 2);
+  }
+  else if (t===3){ // arbre
+    ctx.fillStyle = COL.grass2;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.trunk;
+    ctx.fillRect(x+6,y+10,4,6);
+    ctx.fillStyle = COL.tree1;
+    ctx.beginPath(); ctx.arc(x+8,y+8,7,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = COL.tree2;
+    ctx.beginPath(); ctx.arc(x+6,y+6,4,0,Math.PI*2); ctx.fill();
+  }
+  else if (t===4){ // haute herbe (animée)
+    ctx.fillStyle = COL.grass2;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.grass3;
+    const off = Math.sin(t2*0.006 + tx*0.5) * 1;
+    for (let i=0;i<4;i++){
+      ctx.fillRect(x+2+i*3, y+4+off, 2, 8);
+    }
+  }
+  else if (t===5){ // mur de maison
+    ctx.fillStyle = COL.wall;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.wall2;
+    ctx.fillRect(x,y+TILE-2,TILE,2);
+  }
+  else if (t===6){ // toit
+    ctx.fillStyle = COL.roof;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.roof2;
+    ctx.fillRect(x,y+8,TILE,2);
+    ctx.fillRect(x+7,y,2,TILE);
+  }
+  else if (t===7){ // porte
+    ctx.fillStyle = '#5a3b1e';
+    ctx.fillRect(x+2,y+2,TILE-4,TILE-4);
+    ctx.fillStyle = '#3a2510';
+    ctx.fillRect(x+3,y+10,2,2);
+  }
+  else if (t===8){ // barrière
+    ctx.fillStyle = COL.grass2;
+    ctx.fillRect(x,y,TILE,TILE);
+    ctx.fillStyle = COL.fence;
+    ctx.fillRect(x+2,y+4,2,12);
+    ctx.fillRect(x+11,y+4,2,12);
+    ctx.fillRect(x+2,y+7,11,2);
+    ctx.fillRect(x+2,y+11,11,2);
+  }
+  else {
+    ctx.fillStyle = COL.grass1;
+    ctx.fillRect(x,y,TILE,TILE);
+  }
+
+  // Fleurs décoratives (pseudo-aléatoire, évite les autres tuiles)
+  if (t===0 && ((tx*7+ty*13)%23===0)){
+    ctx.fillStyle = COL.flower1;
+    ctx.fillRect(x+4,y+6,3,3);
+    ctx.fillStyle = COL.flower2;
+    ctx.fillRect(x+10,y+10,3,3);
+  }
+}
+
+function drawSign(x, y) {
+  ctx.fillStyle = COL.trunk;
+  ctx.fillRect(x+7, y+8, 2, 8);
+  ctx.fillStyle = COL.sign;
+  ctx.fillRect(x+2, y+2, 12, 8);
+  ctx.fillStyle = COL.signTxt;
+  ctx.fillRect(x+4, y+4, 8, 1);
+  ctx.fillRect(x+4, y+6, 6, 1);
+}
+
+/* =========================================================================
+   RENDU — COMBAT
+   ========================================================================= */
+function drawBattle() {
+  if (!battle) return;
+
+  // Fond ciel + herbe
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#8fd4ff');
+  g.addColorStop(0.5,'#c9f0ff');
+  g.addColorStop(0.5,'#7bc043');
+  g.addColorStop(1,'#4d8a2a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // Nuages
+  for (let i=0;i<3;i++){
+    const cx = (globalT*0.01 + i*90)%(W+60)-30;
+    ctx.fillStyle='rgba(255,255,255,0.8)';
+    ctx.beginPath(); ctx.arc(cx, 30, 12, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx+12, 28, 10, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx-10, 32, 8, 0, Math.PI*2); ctx.fill();
+  }
+
+  // Socles
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath(); ctx.ellipse(180, 90, 46, 14, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(70, 150, 50, 16, 0, 0, Math.PI*2); ctx.fill();
+
+  // Ennemi
+  const exOff = battle.shakeEnemy>0 ? Math.sin(globalT*0.8)*3 : 0;
+  const eFlash = battle.flashEnemy>0 && Math.floor(globalT/60)%2===0;
+  if (!eFlash) drawCreature(180-20 + exOff, 90-30, battle.enemy.species, 40, 1, globalT);
+
+  // Joueur (dos, sprite inversé simplifié)
+  const myOff = battle.shakeMe>0 ? Math.sin(globalT*0.8)*3 : 0;
+  const mFlash = battle.flashMe>0 && Math.floor(globalT/60)%2===0;
+  if (!mFlash) drawCreature(70-20 + myOff, 150-30, battle.myActive.species, 40, -1, globalT);
+
+  // --- Barre ennemi (haut-gauche) ---
+  drawBattlerBox(8, 8, battle.enemy, battle.enemyHpDisplay, false);
+
+  // --- Barre joueur (bas-droite) ---
+  drawBattlerBox(W-108, H-92, battle.myActive, battle.myHpDisplay, true);
+
+  // --- Message / menu ---
+  if (battle.phase === 'menu'){
+    if (battle.sub === 'moves'){
+      drawMovesMenu();
+    } else if (battle.sub === 'bag'){
+      drawBagMenu();
+    } else if (battle.sub === 'team'){
+      drawTeamMenu();
+    } else {
+      drawBattleMainMenu();
+    }
+  } else if (battle.phase === 'end') {
+    drawDialogBox(battle.message || "Combat terminé.", true, H-38, 32);
+  } else {
+    // Message simple
+    drawDialogBox(battle.message || "...", false, H-38, 32);
+  }
+}
+
+function drawBattlerBox(x, y, mon, hpDisplay, showXp) {
+  const w = 100, h = showXp ? 44 : 34;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x, y, w, h, 5, true, true);
+
+  ctx.fillStyle = COL.uiTxt;
+  ctx.font = '9px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  ctx.fillText(mon.name, x+6, y+4);
+  ctx.fillText('N.'+mon.level, x+w-30, y+4);
+
+  // barre PV
+  drawHpBar(x+6, y+18, w-30, 4, hpDisplay, mon.maxHp);
+  ctx.font='7px "Courier New",monospace';
+  ctx.fillText(Math.max(0,Math.floor(hpDisplay))+'/'+mon.maxHp, x+6, y+24);
+
+  if (showXp){
+    drawXpBar(x+6, y+34, w-12, 3, mon.xp, mon.xpNext);
+  }
+}
+
+function drawBattleMainMenu() {
+  const x = W-116, y = H-62, w = 108, h = 56;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x,y,w,h,5,true,true);
+
+  const opts = ['ATTAQUE','SAC','ÉQUIPE','FUITE'];
+  ctx.font = '9px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  const cells = [
+    [x+8, y+8], [x+56, y+8],
+    [x+8, y+32], [x+56, y+32]
+  ];
+  opts.forEach((o,i)=>{
+    const [cx, cy] = cells[i];
+    ctx.fillStyle = (i===battle.menuCursor) ? COL.uiAccent : COL.uiTxt;
+    ctx.fillText(o, cx, cy);
+  });
+}
+
+function drawMovesMenu() {
+  const x = W-116, y = H-62, w = 108, h = 56;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x,y,w,h,5,true,true);
+
+  ctx.font = '8px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  const moves = battle.myActive.moves;
+  moves.forEach((m,i)=>{
+    const yy = y+6+i*12;
+    ctx.fillStyle = (i===battle.moveCursor) ? COL.uiAccent : COL.uiTxt;
+    const mv = MOVES[m.key];
+    ctx.fillText(`${mv.name} (${m.pp})`, x+6, yy);
+  });
+  ctx.fillStyle = COL.uiTxt;
+  ctx.font='7px "Courier New",monospace';
+  ctx.fillText("Échap: retour", x+6, y+h-10);
+}
+
+function drawBagMenu() {
+  const x = W-116, y = H-62, w = 108, h = 56;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x,y,w,h,5,true,true);
+
+  ctx.font = '8px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  const keys = Object.keys(player.bag).filter(k=>player.bag[k]>0);
+  keys.forEach((k,i)=>{
+    const yy = y+6+i*11;
+    ctx.fillStyle = (i===battle.moveCursor) ? COL.uiAccent : COL.uiTxt;
+    ctx.fillText(`${ITEMS[k].name} x${player.bag[k]}`, x+6, yy);
+  });
+  ctx.fillStyle = COL.uiTxt;
+  ctx.font='7px "Courier New",monospace';
+  ctx.fillText("Échap: retour", x+6, y+h-10);
+}
+
+function drawTeamMenu() {
+  const x = W-116, y = H-70, w = 108, h = 64;
+  ctx.fillStyle = COL.uiBg;
+  ctx.strokeStyle = COL.uiBorder;
+  ctx.lineWidth = 2;
+  roundRect(x,y,w,h,5,true,true);
+
+  ctx.font = '8px "Courier New",monospace';
+  ctx.textBaseline = 'top';
+  player.party.forEach((m,i)=>{
+    const yy = y+6+i*11;
+    ctx.fillStyle = (i===battle.moveCursor) ? COL.uiAccent : COL.uiTxt;
+    ctx.fillText(`${m.name} N.${m.level} ${m.hp}/${m.maxHp}`, x+6, yy);
+  });
+  ctx.fillStyle = COL.uiTxt;
+  ctx.font='7px "Courier New",monospace';
+  ctx.fillText("Échap: retour", x+6, y+h-10);
+}
+
+/* =========================================================================
+   BOUCLE PRINCIPALE
+   ========================================================================= */
+let lastTime = performance.now();
+function loop(now) {
+  const dt = Math.min(50, now - lastTime);
+  lastTime = now;
+  globalT = now;
+
+  updateFade(dt);
+
+  // --- UPDATE selon l'état ---
+  if (state === STATE.TITLE){
+    if (consumeConfirm()){
+      beep(880,0.1,'sine',0.06);
+      if (loadGame()){
+        state = STATE.OVERWORLD;
+      } else {
+        state = STATE.STARTER;
+      }
+    }
+  }
+  else if (state === STATE.STARTER){
+    updateStarter();
+  }
+  else if (state === STATE.OVERWORLD){
+    updateOverworld(dt);
+  }
+  else if (state === STATE.DIALOG){
+    updateDialog();
+  }
+  else if (state === STATE.BATTLE){
+    updateBattle(dt);
+  }
+
+  // --- RENDER ---
+  ctx.clearRect(0,0,W,H);
+
+  if (state === STATE.TITLE){
+    drawTitle();
+  } else if (state === STATE.STARTER){
+    drawStarter();
+  } else if (state === STATE.OVERWORLD || state === STATE.DIALOG){
+    drawOverworld();
+  } else if (state === STATE.BATTLE){
+    drawBattle();
+  }
+
+  drawFade();
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
